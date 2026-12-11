@@ -1,0 +1,98 @@
+module fake;
+
+// A fake of the Slack Web API for the tests: chat.postMessage and
+// chat.update with the bot token xoxb-test, and response URLs under
+// /respond/. Channels: C-missing is channel_not_found, C-busy answers 429
+// with Retry-After 3, C-slow stalls two seconds.
+
+import "http/handler" take Handling, HandlingResult, ResponseHandling;
+import "http/request_context" take HttpRequestContext;
+import "http/message" take Request, Response;
+import "http/status" take StatusCode;
+import "http/body" take BytesBody;
+import "http/header" take Headers, Header;
+import "json" take Json, JsonField, ParsedJson;
+import "encoding/utf" take Utf8Encoded;
+import "async/atomic" take Atomic;
+import "time/clock" take Timing;
+import "time/duration" take Duration;
+
+// The fake API.
+object FakeSlack does Handling {
+    has clock is Timing;
+    has calls is Atomic<@string>;
+
+    // A fake that waits on clock when it stalls.
+    FakeSlack(clock is Timing) {
+        self.clock = clock;
+        let none_yet is @string = [];
+        calls = Atomic(none_yet);
+    }
+
+    // The calls so far: "path body".
+    calls() is @string {
+        calls.value();
+    }
+
+    // Answers by path.
+    async handling(request is Request, context is HttpRequestContext) is HandlingResult {
+        let body = await request.text(1048576);
+        let path = request::Head::target.path();
+        calls.replace(calls.value() + [path + " " + body]);
+        if path.starts_with("/respond/") {
+            return self.reply(200, "ok", []);
+        }
+        if (request::Head::headers.maybe("Authorization").text() else "") != "Bearer xoxb-test" {
+            return self.reply(200, "{\"ok\":false,\"error\":\"invalid_auth\"}", []);
+        }
+        let asked = ParsedJson(body).root();
+        let channel = asked.text("channel");
+        if channel == "C-missing" {
+            return self.reply(200, "{\"ok\":false,\"error\":\"channel_not_found\"}", []);
+        }
+        if channel == "C-busy" {
+            return self.reply(429, "", [Header(name: "Retry-After", value: "3")]);
+        }
+        if channel == "C-slow" {
+            await clock.wait(Duration(seconds: 2.rat()));
+        }
+        if path == "/api/chat.postMessage" {
+            let ts = "1765440000.0001" + calls.value().size().string();
+            return self.reply(
+                200,
+                Json(
+                    JsonField("ok", true),
+                    JsonField("channel", channel),
+                    JsonField("ts", ts),
+                    JsonField("message", Json(JsonField("text", asked.text("text"))))
+                ).string(),
+                []
+            );
+        }
+        if path == "/api/chat.update" {
+            return self.reply(
+                200,
+                Json(
+                    JsonField("ok", true),
+                    JsonField("channel", channel),
+                    JsonField("ts", asked.text("ts"))
+                ).string(),
+                []
+            );
+        }
+        self.reply(200, "{\"ok\":false,\"error\":\"unknown_method\"}", []);
+    }
+
+    hidden reply(status is int, text is string, headers is @Header) is HandlingResult {
+        ResponseHandling(
+            Response(
+                status: StatusCode(status).status(),
+                content: BytesBody(
+                    bytes: Utf8Encoded(text).bytes(),
+                    media_type: "application/json"
+                ),
+                headers: Headers(entries: headers)
+            )
+        );
+    }
+}
