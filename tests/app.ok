@@ -1,0 +1,275 @@
+module app_suite;
+
+// The Slack app against the fake of tests/fake.ok on 127.0.0.1: messages to
+// channels and threads, typed failures, and the endpoint end to end:
+// url_verification, a mention answered in its thread by a worker reading
+// the queue, Slack's retry of it dropped, a bot's own message ignored,
+// forged and stale requests refused, and a button answered through its
+// response URL. No real token and no network beyond 127.0.0.1.
+
+import "fake" take FakeSlack;
+import "pkg/slack/src/slack" take SlackClient, SlackFailure, SlackSignature, SlackEndpoint,
+    SlackDelivery, DeliveryKind;
+import "http/server" take HttpServer;
+import "http/server_policy" take ServerPolicy;
+import "http/handler" take Handling;
+import "http/client" take HttpClient;
+import "http/endpoint" take LoopbackEndpoints;
+import "http/message" take Request;
+import "http/method" take Method;
+import "http/body" take BytesBody;
+import "http/header" take Headers, Header;
+import "http/status" take StatusCode;
+import "net/tcp" take TcpListening;
+import "crypto/hmac" take Hmac, HmacHash;
+import "crypto/secret" take SecretBytes;
+import "encoding/utf" take Utf8Encoded;
+import "time/clock" take SystemClock;
+import "time/duration" take Duration;
+import "async/atomic" take Atomic;
+import "async/channel" take Channel, Receiving;
+
+hidden object Servers {
+    Servers();
+
+    async started(handling is Handling) is HttpServer {
+        HttpServer(
+            listener: await TcpListening(port: 0).listener(),
+            handling: handling,
+            policy: ServerPolicy(),
+            clock: SystemClock()
+        ).started();
+    }
+}
+
+hidden object Api {
+    has server is HttpServer;
+    has stub is FakeSlack;
+
+    Api(server is HttpServer, stub is FakeSlack) {
+        self.server = server;
+        self.stub = stub;
+    }
+
+    slack(token is string, timeout is Duration) is SlackClient {
+        SlackClient(
+            token: token,
+            base: self.base() + "/api",
+            client: HttpClient(endpoints: LoopbackEndpoints()),
+            timeout: timeout
+        );
+    }
+
+    slack() is SlackClient {
+        self.slack("xoxb-test", Duration(seconds: 10.rat()));
+    }
+
+    base() is string {
+        "http://127.0.0.1:" + server::Local::port.string();
+    }
+
+    calls() is @string {
+        stub.calls();
+    }
+
+    async close() is void {
+        await server.drain(limit: Duration(seconds: 10.rat()));
+    }
+}
+
+hidden object Apis {
+    Apis();
+
+    async started() is Api {
+        let stub = FakeSlack(SystemClock());
+        Api(server: await Servers().started(stub), stub: stub);
+    }
+}
+
+hidden object Outcome {
+    Outcome();
+
+    async of_post(slack is SlackClient, channel is string) is string {
+        try {
+            (await slack.post(channel: channel, text: "hi")).ts();
+        }
+        catch SlackFailure.rate_limited(seconds) {
+            "rate_limited " + seconds.string();
+        }
+        catch SlackFailure.unauthorized(error) {
+            "unauthorized " + error;
+        }
+        catch SlackFailure.api(error) {
+            "api " + error;
+        }
+        catch SlackFailure.unknown(reason) {
+            "unknown " + reason;
+        };
+    }
+}
+
+async test "messages go to a channel, into a thread, and are updated" {
+    let api = await Apis().started();
+    let slack = api.slack();
+    let posted = await slack.post(channel: "C1", text: "Deploy started");
+    test.is(posted.channel(), "C1");
+    let reply = await slack.post(channel: posted.channel(), text: "Done", thread: posted.ts());
+    test.ok(reply.ts() != posted.ts());
+    await slack.update(channel: "C1", ts: posted.ts(), text: "Deploy finished");
+    test.is(
+        api.calls(),
+        [
+            "/api/chat.postMessage {\"channel\":\"C1\",\"text\":\"Deploy started\"}",
+            "/api/chat.postMessage {\"channel\":\"C1\",\"text\":\"Done\",\"thread_ts\":\"" +
+                posted.ts() + "\"}",
+            "/api/chat.update {\"channel\":\"C1\",\"ts\":\"" + posted.ts() +
+                "\",\"text\":\"Deploy finished\"}"
+        ]
+    );
+    await api.close();
+}
+
+async test "a wrong token, a missing channel, a rate limit and a timeout are typed" {
+    let api = await Apis().started();
+    test.is(
+        await Outcome().of_post(api.slack("xoxb-wrong", Duration(seconds: 10.rat())), "C1"),
+        "unauthorized invalid_auth"
+    );
+    test.is(await Outcome().of_post(api.slack(), "C-missing"), "api channel_not_found");
+    test.is(await Outcome().of_post(api.slack(), "C-busy"), "rate_limited 3");
+    test.is(
+        await Outcome().of_post(api.slack("xoxb-test", Duration(seconds: rat(3, 10))), "C-slow"),
+        "unknown no answer within the timeout"
+    );
+    await api.close();
+}
+
+// The worker: answers mentions in their thread and buttons through their
+// response URL, ignores bots, for count deliveries.
+hidden object Bot {
+    has slack is SlackClient;
+    has inbox is Receiving<SlackDelivery>;
+
+    Bot(slack is SlackClient, inbox is Receiving<SlackDelivery>) {
+        self.slack = slack;
+        self.inbox = inbox;
+    }
+
+    async run(count is int) is @string {
+        let none_yet is @string = [];
+        let done = Atomic(none_yet);
+        for 0..count -> _index {
+            let delivery = await inbox.item();
+            if delivery.kind() == DeliveryKind.event {
+                let event = delivery.event();
+                if event.from_bot() {
+                    done.replace(done.value() + ["ignored " + event.id()]);
+                }
+                else {
+                    await slack.post(
+                        channel: event.channel(),
+                        text: "Hi <@" + event.user() + ">",
+                        thread: event.thread()
+                    );
+                    done.replace(done.value() + ["answered " + event.id()]);
+                }
+            }
+            else {
+                let interaction = delivery.interaction();
+                await slack.respond(
+                    response_url: interaction.response_url(),
+                    text: "Approved " + interaction.value()
+                );
+                done.replace(done.value() + ["pressed " + interaction.action_id()]);
+            }
+        }
+        done.value();
+    }
+}
+
+hidden object Signed {
+    has port is int;
+    has secret is string;
+
+    Signed(port is int, secret is string) {
+        self.port = port;
+        self.secret = secret;
+    }
+
+    // Posts body of media_type signed at now + shift seconds; the status and the answer.
+    async post(body is string, media_type is string, shift is int, retry is bool) is string {
+        let stamp = (SystemClock().instant().unix_duration()::Span::seconds.int() + shift).string();
+        let signature = "v0=" + Hmac(
+            HmacHash.sha256,
+            SecretBytes(Utf8Encoded(secret).bytes()),
+            Utf8Encoded("v0:" + stamp + ":" + body).bytes()
+        ).hex();
+        let retried is @Header = if retry: [Header(name: "X-Slack-Retry-Num", value: "1")] else: [];
+        let client = HttpClient(endpoints: LoopbackEndpoints());
+        let reply = await client.response(
+            Request(
+                url: "http://127.0.0.1:" + port.string() + "/slack/events",
+                method: Method.post,
+                content: BytesBody(bytes: Utf8Encoded(body).bytes(), media_type: media_type),
+                headers: Headers(
+                    entries: [
+                        Header(name: "X-Slack-Request-Timestamp", value: stamp),
+                        Header(name: "X-Slack-Signature", value: signature)
+                    ] + retried
+                )
+            )
+        );
+        let text = await reply.text();
+        StatusCode(reply::Head::status).number().string() + (if text == "": "" else: " " + text);
+    }
+}
+
+async test "the endpoint verifies, acknowledges and queues; a worker answers" {
+    let api = await Apis().started();
+    let inbox is Channel<SlackDelivery> = Channel(capacity: 16);
+    let endpoint = await Servers().started(
+        SlackEndpoint(signature: SlackSignature("signing-secret"), inbox: inbox.sending())
+    );
+    let bot = spawn Bot(slack: api.slack(), inbox: inbox.receiving()).run(3);
+    let slack_side = Signed(endpoint::Local::port, "signing-secret");
+    let forger = Signed(endpoint::Local::port, "forged-secret");
+    let json = "application/json";
+    test.is(
+        await slack_side.post(
+            "{\"type\":\"url_verification\",\"challenge\":\"3eZbrw1aB\"}",
+            json,
+            0,
+            false
+        ),
+        "200 3eZbrw1aB"
+    );
+    let mention = "{\"type\":\"event_callback\",\"team_id\":\"T1\",\"event_id\":\"Ev1\",\"event\":{\"type\":\"app_mention\",\"user\":\"U1\",\"text\":\"<@B1> hi\",\"ts\":\"1765440000.000100\",\"channel\":\"C1\"}}";
+    test.is(await slack_side.post(mention, json, 0, false), "200");
+    // Slack's retry of the same event is acknowledged and dropped.
+    test.is(await slack_side.post(mention, json, 0, true), "200");
+    let own = "{\"type\":\"event_callback\",\"event_id\":\"Ev2\",\"event\":{\"type\":\"message\",\"bot_id\":\"B1\",\"text\":\"Hi\",\"ts\":\"1765440001.000100\",\"channel\":\"C1\"}}";
+    test.is(await slack_side.post(own, json, 0, false), "200");
+    test.is(await forger.post(mention.replace("Ev1", "Ev3"), json, 0, false), "401 unverified");
+    test.is(
+        await slack_side.post(mention.replace("Ev1", "Ev4"), json, -600, false),
+        "401 unverified"
+    );
+    test.is(
+        await slack_side.post("{\"type\":\"app_rate_limited\"}", json, 0, false),
+        "400 malformed"
+    );
+    let button = "payload=%7B%22type%22%3A%22block_actions%22%2C%22user%22%3A%7B%22id%22%3A%22U1%22%7D%2C%22response_url%22%3A%22" +
+        api.base().replace(":", "%3A").replace("/", "%2F") +
+        "%2Frespond%2F1%22%2C%22actions%22%3A%5B%7B%22action_id%22%3A%22approve%22%2C%22value%22%3A%22deploy-7%22%7D%5D%7D";
+    test.is(await slack_side.post(button, "application/x-www-form-urlencoded", 0, false), "200");
+    test.is(await bot, ["answered Ev1", "ignored Ev2", "pressed approve"]);
+    test.is(
+        api.calls(),
+        [
+            "/api/chat.postMessage {\"channel\":\"C1\",\"text\":\"Hi <@U1>\",\"thread_ts\":\"1765440000.000100\"}",
+            "/respond/1 {\"text\":\"Approved deploy-7\",\"response_type\":\"ephemeral\",\"replace_original\":false}"
+        ]
+    );
+    await endpoint.drain(limit: Duration(seconds: 10.rat()));
+    await api.close();
+}

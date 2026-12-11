@@ -1,0 +1,776 @@
+module slack;
+
+// A Slack app for Okkama (https://api.slack.com): messages to channels and
+// threads through the Web API, and an endpoint for the Events API and
+// interactive callbacks that checks Slack's signature, acknowledges at once
+// and hands each delivery, deduplicated, to a queue your worker reads.
+//
+//     let slack = SlackClient(token: Environment().text("SLACK_BOT_TOKEN"));
+//     let posted = await slack.post(channel: "C0123", text: "Deploy started");
+//     await slack.post(channel: posted.channel(), text: "Done", thread: posted.ts());
+//
+//     let inbox is Channel<SlackDelivery> = Channel(capacity: 1000);
+//     let endpoint = SlackEndpoint(
+//         signature: SlackSignature(Environment().text("SLACK_SIGNING_SECRET")),
+//         inbox: inbox.sending()
+//     );                                                // serve it with std's HttpServer
+//     loop { let delivery = await inbox.receiving().item(); … }
+//
+// Slack wants an answer within three seconds and retries otherwise; the
+// endpoint answers as soon as the delivery is verified and queued, and drops
+// the retries of an event it already queued. A rate limit is
+// SlackFailure.rate_limited with Retry-After's seconds. The token goes only
+// in the Authorization header and never into a failure.
+
+import "json" take Json, JsonField, JsonKind, ParsedJson;
+import "http/client" take HttpClient;
+import "http/exchange" take Exchanging;
+import "http/message" take Request, Response;
+import "http/method" take Method;
+import "http/body" take JsonBody, TextBody;
+import "http/header" take Headers, Header;
+import "http/status" take StatusCode;
+import "http/handler" take Handling, HandlingResult, ResponseHandling;
+import "http/request_context" take HttpRequestContext;
+import "url/query" take ParsedQuery;
+import "crypto/hmac" take Hmac, HmacHash;
+import "crypto/secret" take SecretBytes;
+import "crypto/constant_time" take ConstantTimeEqual;
+import "encoding/hex" take HexDecoded;
+import "encoding/utf" take Utf8Encoded, Utf8Decoded;
+import "time/clock" take Timing, SystemClock, Instant, MonotonicInstant;
+import "time/duration" take Duration;
+import "async/timeout" take Within, TimedOut;
+import "async/atomic" take Atomic;
+import "async/channel" take Sending;
+import "strings/parse" take Number;
+
+// Why a Web API call failed. No failure carries the token.
+enum SlackFailure is Error = (
+    // HTTP 429: wait retry_after seconds (Slack's limits are per method and workspace).
+    rate_limited(retry_after is int),
+    // A token that is wrong, revoked or of an uninstalled app (invalid_auth,
+    // not_authed, token_revoked, account_inactive).
+    unauthorized(error is string),
+    // ok: false with Slack's error (channel_not_found, not_in_channel, …).
+    api(error is string),
+    // A failed HTTP status.
+    http(status is int),
+    // No answer in time or a lost connection: the message may have been
+    // posted; look before posting again.
+    unknown(reason is string),
+    // An answer that is not what the API documents.
+    malformed(reason is string)
+);
+
+// The Web API with a bot token.
+object SlackClient {
+    has token, base is string;
+    has client is Exchanging;
+    has timeout is Duration;
+    has clock is Timing;
+
+    // The Web API at base (https://slack.com/api) with a bot token (xoxb-…).
+    SlackClient(
+        token is string,
+        base is string = "https://slack.com/api",
+        client is Exchanging = HttpClient(),
+        timeout is Duration = Duration(seconds: 30.rat()),
+        clock is Timing = SystemClock()
+    ) {
+        confirm token != "" else throw SlackFailure.malformed("an empty token");
+        self.token = token;
+        self.base = base;
+        self.client = client;
+        self.timeout = timeout;
+        self.clock = clock;
+    }
+
+    // Posts text (and Block Kit blocks, when not null) to a channel id, or
+    // in the thread whose parent has the timestamp thread.
+    async post(
+        channel is string,
+        text is string,
+        thread is string = "",
+        blocks is Json = Json()
+    ) is SlackMessage {
+        let threaded is @JsonField = if thread == "": [] else: [JsonField("thread_ts", thread)];
+        let blocked is @JsonField = if blocks.kind() == JsonKind.null_value: [] else: [
+            JsonField("blocks", blocks)
+        ];
+        let answer = await self.call(
+            "chat.postMessage",
+            Json(fields: [JsonField("channel", channel), JsonField("text", text)] + threaded +
+                blocked)
+        );
+        SlackMessage(answer);
+    }
+
+    // Replaces the text (and blocks) of the message at ts in channel.
+    async update(
+        channel is string,
+        ts is string,
+        text is string,
+        blocks is Json = Json()
+    ) is SlackMessage {
+        let blocked is @JsonField = if blocks.kind() == JsonKind.null_value: [] else: [
+            JsonField("blocks", blocks)
+        ];
+        let answer = await self.call(
+            "chat.update",
+            Json(
+                fields: [
+                    JsonField("channel", channel),
+                    JsonField("ts", ts),
+                    JsonField("text", text)
+                ] + blocked
+            )
+        );
+        SlackMessage(answer);
+    }
+
+    // Answers an interaction through its response_url (valid 30 minutes,
+    // five times): text in the channel, or only to the user when ephemeral,
+    // replacing the message that had the button when replace is true.
+    async respond(
+        response_url is string,
+        text is string,
+        ephemeral is bool = true,
+        replace is bool = false
+    ) is void {
+        let body = Json(
+            JsonField("text", text),
+            JsonField("response_type", if ephemeral: "ephemeral" else: "in_channel"),
+            JsonField("replace_original", replace)
+        );
+        await self.exchanged(
+            Request(url: response_url, method: Method.post, content: JsonBody(body)),
+            false
+        );
+    }
+
+    // Any other Web API method with a JSON body; the answer when ok.
+    async call(method is string, body is Json) is Json {
+        await self.exchanged(
+            Request(
+                url: base + "/" + method,
+                method: Method.post,
+                content: JsonBody(body),
+                headers: Headers(Header(name: "Authorization", value: "Bearer " + token))
+            ),
+            true
+        );
+    }
+
+    hidden async exchanged(request is Request, web_api is bool) is Json {
+        let fetched = try {
+            await Within(origin: self.fetched(request), limit: timeout, clock: clock).outcome();
+        }
+        catch e is TimedOut {
+            throw SlackFailure.unknown("no answer within the timeout");
+        }
+        catch e is Error {
+            throw SlackFailure.unknown("the connection failed");
+        };
+        fetched.checked(web_api);
+    }
+
+    hidden async fetched(request is Request) is SlackAnswer {
+        let reply = await client.response(request);
+        SlackAnswer(
+            status: StatusCode(reply::Head::status).number(),
+            retry_after: reply::Head::headers.maybe("Retry-After").text() else "0",
+            text: await reply.text()
+        );
+    }
+}
+
+// A message Slack posted.
+object SlackMessage {
+    has json is Json;
+
+    // The answer of chat.postMessage or chat.update.
+    SlackMessage(json is Json) {
+        confirm json.has("channel") && json.has("ts")
+            else throw SlackFailure.malformed("a message answer without channel or ts");
+        self.json = json;
+    }
+
+    // The channel id.
+    channel() is string {
+        SlackText(json).of("channel");
+    }
+
+    // Its timestamp: its id in the channel, and the thread to reply in.
+    ts() is string {
+        SlackText(json).of("ts");
+    }
+}
+
+// Why a delivery to the endpoint was refused.
+enum WebhookFailure is Error = (
+    // No X-Slack-Signature or X-Slack-Request-Timestamp header.
+    unsigned,
+    // The signature does not match: another signing secret, or a changed body.
+    mismatch,
+    // Signed this many seconds ago, more than the tolerance: perhaps a replay.
+    stale(age is int),
+    // A body that is not an event or an interaction.
+    malformed(reason is string)
+);
+
+// Checks Slack's request signature with the app's signing secret.
+object SlackSignature {
+    has secret is string;
+    has tolerance is Duration;
+    has clock is Timing;
+
+    // The signing secret; requests signed more than tolerance ago are refused.
+    SlackSignature(
+        secret is string,
+        tolerance is Duration = Duration(seconds: 300.rat()),
+        clock is Timing = SystemClock()
+    ) {
+        confirm secret != "" else throw WebhookFailure.malformed("an empty signing secret");
+        self.secret = secret;
+        self.tolerance = tolerance;
+        self.clock = clock;
+    }
+
+    // Checks a request: the X-Slack-Request-Timestamp and X-Slack-Signature
+    // headers ("" when absent) and the raw body, exactly as received.
+    verify(timestamp is string, signature is string, body is @byte) is void {
+        confirm timestamp != "" && signature != "" else throw WebhookFailure.unsigned;
+        let stamp = try {
+            Number(timestamp).int();
+        }
+        catch e is Error {
+            throw WebhookFailure.mismatch;
+        };
+        confirm signature.starts_with("v0=") else throw WebhookFailure.mismatch;
+        let given = try {
+            HexDecoded(signature.slice(3, signature.length())).bytes();
+        }
+        catch e is Error {
+            throw WebhookFailure.mismatch;
+        };
+        let expected = Hmac(
+            HmacHash.sha256,
+            SecretBytes(Utf8Encoded(secret).bytes()),
+            Utf8Encoded("v0:" + timestamp + ":").bytes() + body
+        ).bytes();
+        confirm given.size() == expected.size() && ConstantTimeEqual(given, expected).matches()
+            else throw WebhookFailure.mismatch;
+        let now = clock.instant().unix_duration()::Span::seconds.int();
+        let age = if now > stamp: now - stamp else: stamp - now;
+        confirm age <= tolerance::Span::seconds.int() else throw WebhookFailure.stale(age);
+    }
+}
+
+// An Events API event.
+object SlackEvent {
+    has json is Json;
+
+    // The event_callback envelope.
+    SlackEvent(json is Json) {
+        confirm json.kind() == JsonKind.object_value
+            && json.has("event_id")
+            && json.has("event")
+            && json.get("event").kind() == JsonKind.object_value
+            else throw WebhookFailure.malformed("an event callback without event_id or event");
+        self.json = json;
+    }
+
+    // Its id (Ev…), the same on Slack's retries: the key for deduplication.
+    id() is string {
+        SlackText(json).of("event_id");
+    }
+
+    // The event's type (message, app_mention, reaction_added, …).
+    type() is string {
+        SlackText(self.event()).of("type");
+    }
+
+    // The channel it happened in, or "".
+    channel() is string {
+        SlackText(self.event()).of("channel");
+    }
+
+    // The user who caused it, or "".
+    user() is string {
+        SlackText(self.event()).of("user");
+    }
+
+    // The message text, or "".
+    text() is string {
+        SlackText(self.event()).of("text");
+    }
+
+    // The message's timestamp, or "".
+    ts() is string {
+        SlackText(self.event()).of("ts");
+    }
+
+    // The thread to answer in: the parent's timestamp, or the message's own.
+    thread() is string {
+        let parent = SlackText(self.event()).of("thread_ts");
+        if parent != "": parent else: self.ts();
+    }
+
+    // Whether a bot (this app included) wrote it: answering those loops.
+    from_bot() is bool {
+        self.event().has("bot_id") || SlackText(self.event()).of("subtype") == "bot_message";
+    }
+
+    // The workspace id.
+    team() is string {
+        SlackText(json).of("team_id");
+    }
+
+    // The inner event object.
+    event() is Json {
+        json.get("event");
+    }
+}
+
+// An interactive callback: a button, a menu, a modal submitted, a shortcut.
+object SlackInteraction {
+    has json is Json;
+
+    // The payload.
+    SlackInteraction(json is Json) {
+        confirm json.kind() == JsonKind.object_value && json.has("type")
+            else throw WebhookFailure.malformed("an interaction payload without type");
+        self.json = json;
+    }
+
+    // block_actions, view_submission, shortcut, message_action, …
+    type() is string {
+        SlackText(json).of("type");
+    }
+
+    // The user's id.
+    user() is string {
+        if json.has("user"): SlackText(json.get("user")).of("id") else: "";
+    }
+
+    // The channel's id, or "".
+    channel() is string {
+        if json.has("channel"): SlackText(json.get("channel")).of("id") else: "";
+    }
+
+    // The action_id of the first action of block_actions, or "".
+    action_id() is string {
+        SlackText(self.action()).of("action_id");
+    }
+
+    // The value of the first action, or "".
+    value() is string {
+        SlackText(self.action()).of("value");
+    }
+
+    // The timestamp of the message that held the action, or "".
+    message_ts() is string {
+        if json.has("message"): SlackText(json.get("message")).of("ts") else: "";
+    }
+
+    // Where to answer it (SlackClient.respond), or "".
+    response_url() is string {
+        SlackText(json).of("response_url");
+    }
+
+    // The trigger to open a modal with, or "".
+    trigger_id() is string {
+        SlackText(json).of("trigger_id");
+    }
+
+    // The whole payload.
+    payload() is Json {
+        json;
+    }
+
+    hidden action() is Json {
+        if json.has("actions")
+            && json.get("actions").kind() == JsonKind.array_value
+            && json.get("actions").size() > 0 {
+            json.get("actions").at(0);
+        }
+        else {
+            Json(fields: []);
+        }
+    }
+}
+
+// What a delivery is.
+enum DeliveryKind = (
+    // An Events API event: event().
+    event,
+    // An interactive callback: interaction().
+    interaction
+);
+
+// One verified delivery, as the endpoint queues it.
+object SlackDelivery {
+    has kind is DeliveryKind;
+    has json is Json;
+
+    // A delivery of kind with its JSON.
+    SlackDelivery(kind is DeliveryKind, json is Json) {
+        self.kind = kind;
+        self.json = json;
+    }
+
+    // What it is.
+    kind() is DeliveryKind {
+        kind;
+    }
+
+    // The event of an event delivery.
+    event() is SlackEvent {
+        confirm kind == DeliveryKind.event else throw WebhookFailure.malformed("not an event");
+        SlackEvent(json);
+    }
+
+    // The interaction of an interaction delivery.
+    interaction() is SlackInteraction {
+        confirm kind == DeliveryKind.interaction
+            else throw WebhookFailure.malformed("not an interaction");
+        SlackInteraction(json);
+    }
+}
+
+// The event ids queued so far, the last capacity of them.
+object ProcessedEvents {
+    has capacity is int;
+    has ids is Atomic<@string>;
+
+    // Remembers the last capacity ids.
+    ProcessedEvents(capacity is int = 10000) {
+        confirm capacity > 0 else throw WebhookFailure.malformed("capacity must be positive");
+        self.capacity = capacity;
+        let none_yet is @string = [];
+        ids = Atomic(none_yet);
+    }
+
+    // Whether event is new; a new one is recorded at once.
+    first(event is SlackEvent) is bool {
+        let known = ids.value();
+        if known.contains(event.id()) {
+            return false;
+        }
+        let kept = if known.size() >= capacity: known.slice(
+            known.size() - capacity + 1,
+            known.size()
+        ) else: known;
+        ids.replace(kept + [event.id()]);
+        true;
+    }
+}
+
+// The endpoint for the Events API and interactivity (one Request URL for
+// both, or the same object behind two). Each request is checked, then:
+// url_verification is answered with its challenge; an event is queued once
+// (Slack's retries of it are acknowledged and dropped); an interaction
+// (form-encoded payload) is queued. Every verified request is answered 200
+// as soon as it is queued, inside Slack's three seconds; a forged or stale
+// one gets 401, a body that is neither 400.
+object SlackEndpoint does Handling {
+    has signature is SlackSignature;
+    has inbox is Sending<SlackDelivery>;
+    has processed is ProcessedEvents;
+
+    // Requests checked by signature, deduplicated by processed, queued to inbox.
+    SlackEndpoint(
+        signature is SlackSignature,
+        inbox is Sending<SlackDelivery>,
+        processed is ProcessedEvents = ProcessedEvents()
+    ) {
+        self.signature = signature;
+        self.inbox = inbox;
+        self.processed = processed;
+    }
+
+    // Answers one request.
+    async handling(request is Request, context is HttpRequestContext) is HandlingResult {
+        let body = await request.bytes(1048576);
+        let headers = request::Head::headers;
+        let verified = try {
+            signature.verify(
+                headers.maybe("X-Slack-Request-Timestamp").text() else "",
+                headers.maybe("X-Slack-Signature").text() else "",
+                body
+            );
+            true;
+        }
+        catch e is WebhookFailure {
+            false;
+        };
+        if !verified {
+            return self.answered(401, "unverified");
+        }
+        let parsed = SlackParsed(body);
+        let challenge = parsed.challenge();
+        if challenge != "" {
+            return self.answered(200, challenge);
+        }
+        let delivery = try {
+            parsed.delivery();
+        }
+        catch e is Error {
+            return self.answered(400, "malformed");
+        };
+        if delivery.kind() == DeliveryKind.event && !processed.first(delivery.event()) {
+            return self.answered(200, "");
+        }
+        await inbox.send(delivery);
+        self.answered(200, "");
+    }
+
+    hidden answered(status is int, text is string) is HandlingResult {
+        ResponseHandling(Response(status: StatusCode(status).status(), content: TextBody(text)));
+    }
+}
+
+// A verified body read as a delivery: JSON for the Events API, a form with
+// a payload field for interactivity.
+hidden object SlackParsed {
+    has body is @byte;
+
+    SlackParsed(body is @byte) {
+        self.body = body;
+    }
+
+    // The challenge of a url_verification request, or "".
+    challenge() is string {
+        let text = try {
+            Utf8Decoded(body).string();
+        }
+        catch e is Error {
+            "";
+        };
+        if !text.starts_with("{") {
+            return "";
+        }
+        let parsed = try {
+            ParsedJson(text).root();
+        }
+        catch e is Error {
+            Json();
+        };
+        if SlackText(parsed).of("type") == "url_verification": SlackText(parsed)
+            .of("challenge") else: "";
+    }
+
+    delivery() is SlackDelivery {
+        let text = Utf8Decoded(body).string();
+        if text.starts_with("{") {
+            let parsed = ParsedJson(text).root();
+            let type = SlackText(parsed).of("type");
+            confirm type == "event_callback"
+                else throw WebhookFailure.malformed("an event of type " + type);
+            SlackEvent(parsed);
+            return SlackDelivery(DeliveryKind.event, parsed);
+        }
+        let payload = ParsedQuery(text).parameters().text("payload");
+        let parsed = ParsedJson(payload).root();
+        SlackInteraction(parsed);
+        SlackDelivery(DeliveryKind.interaction, parsed);
+    }
+}
+
+hidden object SlackAnswer {
+    has status is int;
+    has wait, text is string;
+
+    SlackAnswer(status is int, retry_after is string, text is string) {
+        self.status = status;
+        wait = retry_after;
+        self.text = text;
+    }
+
+    // The answer, or the failure it is; web_api answers carry ok.
+    checked(web_api is bool) is Json {
+        if status == 429 {
+            let seconds = try {
+                Number(wait).int();
+            }
+            catch e is Error {
+                1;
+            };
+            throw SlackFailure.rate_limited(seconds);
+        }
+        if status >= 500 {
+            throw SlackFailure.unknown("HTTP " + status.string());
+        }
+        confirm status >= 200 && status < 300 else throw SlackFailure.http(status);
+        if !web_api {
+            return Json();
+        }
+        let parsed = try {
+            ParsedJson(text).root();
+        }
+        catch e is Error {
+            throw SlackFailure.malformed("an answer that is not JSON");
+        };
+        confirm parsed.kind() == JsonKind.object_value && parsed.has("ok")
+            else throw SlackFailure.malformed("an answer without ok");
+        if parsed.boolean("ok") {
+            return parsed;
+        }
+        let error = SlackText(parsed).of("error");
+        if ["invalid_auth", "not_authed", "token_revoked", "account_inactive", "token_expired"]
+            .contains(error) {
+            throw SlackFailure.unauthorized(error);
+        }
+        if error == "ratelimited" {
+            throw SlackFailure.rate_limited(1);
+        }
+        throw SlackFailure.api(error);
+    }
+}
+
+// A string member of an object, or "" when it is absent, null or not a string.
+hidden object SlackText {
+    has json is Json;
+
+    SlackText(json is Json) {
+        self.json = json;
+    }
+
+    of(name is string) is string {
+        if json.kind() == JsonKind.object_value
+            && json.has(name)
+            && json.get(name).kind() == JsonKind.string_value {
+            json.text(name);
+        }
+        else {
+            "";
+        }
+    }
+}
+
+// A clock at a fixed Unix second, for the tests.
+hidden object FixedSecond does Timing {
+    has second is int;
+
+    FixedSecond(second is int) {
+        self.second = second;
+    }
+
+    instant() is Instant {
+        Instant(origin: Duration(seconds: second.rat()));
+    }
+
+    monotonic_instant() is MonotonicInstant {
+        MonotonicInstant(Duration(seconds: second.rat()));
+    }
+
+    async wait(duration is Duration) is void {}
+}
+
+test "a request is accepted only when signed with the secret and recent" {
+    let body = Utf8Encoded(
+        "{\"token\":\"x\",\"team_id\":\"T1\",\"type\":\"event_callback\",\"event_id\":\"Ev1\",\"event_time\":1765440000,\"event\":{\"type\":\"app_mention\",\"user\":\"U1\",\"text\":\"<@B1> hi\",\"ts\":\"1765440000.000100\",\"channel\":\"C1\"}}"
+    ).bytes();
+    // Made with Python's hmac (README, "Tests").
+    let genuine = "v0=13d75a41be9be1e0b6764d457f2b68e0fd22b1125fe4bada1dde4d58c74daa47";
+    let secret = "8f742231b10e8888abcd99yyyzzz85a5";
+    let at = (
+        stamp is string,
+        signature is string,
+        data is @byte,
+        key is string,
+        second is int
+    ) is string {
+        try {
+            SlackSignature(secret: key, clock: FixedSecond(second)).verify(stamp, signature, data);
+            "accepted";
+        }
+        catch WebhookFailure.unsigned {
+            "unsigned";
+        }
+        catch WebhookFailure.mismatch {
+            "mismatch";
+        }
+        catch WebhookFailure.stale(age) {
+            "stale " + age.string();
+        }
+        catch WebhookFailure.malformed(reason) {
+            reason;
+        };
+    };
+    test.is(at("1765440000", genuine, body, secret, 1765440060), "accepted");
+    test.is(at("1765440000", genuine, body, "another-secret", 1765440060), "mismatch");
+    test.is(
+        at("1765440000", genuine, body + Utf8Encoded(" ").bytes(), secret, 1765440060),
+        "mismatch"
+    );
+    test.is(at("1765440001", genuine, body, secret, 1765440060), "mismatch");
+    test.is(at("1765440000", genuine, body, secret, 1765440000 + 301), "stale 301");
+    test.is(at("1765440000", genuine, body, secret, 1765440000 - 301), "stale 301");
+    test.is(at("", genuine, body, secret, 1765440060), "unsigned");
+    test.is(at("1765440000", "v1=13d7", body, secret, 1765440060), "mismatch");
+    let event = SlackParsed(body).delivery().event();
+    test.is(
+        event.type() + " " + event.channel() + " " + event.user() + " " + event.thread(),
+        "app_mention C1 U1 1765440000.000100"
+    );
+    test.ok(!event.from_bot());
+}
+
+test "an interaction is read from its form payload" {
+    let body = Utf8Encoded(
+        "payload=%7B%22type%22%3A%22block_actions%22%2C%22user%22%3A%7B%22id%22%3A%22U1%22%7D%2C%22channel%22%3A%7B%22id%22%3A%22C1%22%7D%2C%22message%22%3A%7B%22ts%22%3A%221.2%22%7D%2C%22response_url%22%3A%22https%3A%2F%2Fhooks.slack.com%2Factions%2F1%22%2C%22actions%22%3A%5B%7B%22action_id%22%3A%22approve%22%2C%22value%22%3A%22deploy-7%22%7D%5D%7D"
+    ).bytes();
+    let interaction = SlackParsed(body).delivery().interaction();
+    test.is(interaction.type(), "block_actions");
+    test.is(interaction.action_id() + " " + interaction.value(), "approve deploy-7");
+    test.is(
+        interaction.user() + " " + interaction.channel() + " " + interaction.message_ts(),
+        "U1 C1 1.2"
+    );
+    test.is(interaction.response_url(), "https://hooks.slack.com/actions/1");
+    test.throws(WebhookFailure) {
+        SlackParsed(Utf8Encoded("{\"type\":\"app_rate_limited\"}").bytes()).delivery();
+    };
+}
+
+test "Web API answers become messages or typed failures" {
+    let failure = (status is int, wait is string, text is string) is string {
+        try {
+            SlackAnswer(status: status, retry_after: wait, text: text).checked(true);
+            "ok";
+        }
+        catch SlackFailure.rate_limited(seconds) {
+            "rate_limited " + seconds.string();
+        }
+        catch SlackFailure.unauthorized(error) {
+            "unauthorized " + error;
+        }
+        catch SlackFailure.api(error) {
+            "api " + error;
+        }
+        catch SlackFailure.http(code) {
+            "http " + code.string();
+        }
+        catch SlackFailure.unknown(reason) {
+            "unknown " + reason;
+        };
+    };
+    test.is(failure(200, "", "{\"ok\":true,\"channel\":\"C1\",\"ts\":\"1.2\"}"), "ok");
+    test.is(failure(429, "30", ""), "rate_limited 30");
+    test.is(
+        failure(200, "", "{\"ok\":false,\"error\":\"invalid_auth\"}"),
+        "unauthorized invalid_auth"
+    );
+    test.is(
+        failure(200, "", "{\"ok\":false,\"error\":\"channel_not_found\"}"),
+        "api channel_not_found"
+    );
+    test.is(failure(404, "", ""), "http 404");
+    test.is(failure(503, "", ""), "unknown HTTP 503");
+    test.is(
+        SlackMessage(ParsedJson("{\"ok\":true,\"channel\":\"C1\",\"ts\":\"1.2\"}").root()).ts(),
+        "1.2"
+    );
+}

@@ -1,0 +1,44 @@
+module quickstart;
+
+// Posts a message to a channel and answers it in its thread.
+// SLACK_BOT_TOKEN is the bot token (xoxb-…) of an app invited to the
+// channel; SLACK_API_BASE another endpoint (the tests' fake). The channel
+// id is the first argument.
+
+import "pkg/slack/src/slack" take SlackClient, SlackFailure;
+import "http/client" take HttpClient;
+import "http/endpoint" take AllEndpoints;
+import "os/environment" take Environment;
+import "cli/arguments" take ProcessArguments;
+import "io/stdout" take Stdout, Stderr;
+
+async main() is int {
+    let environment = Environment();
+    let slack = SlackClient(
+        token: environment.text("SLACK_BOT_TOKEN"),
+        base: environment.maybe("SLACK_API_BASE").text() else "https://slack.com/api",
+        client: HttpClient(endpoints: AllEndpoints())
+    );
+    let arguments = ProcessArguments().strings();
+    let channel = if arguments.size() > 0: arguments[0] else: "C0123456789";
+    let out = Stdout();
+    try {
+        let posted = await slack.post(channel: channel, text: "Hello from Okkama");
+        out.writeln("posted ", posted.ts(), " in ", posted.channel());
+        let reply = await slack.post(
+            channel: posted.channel(),
+            text: "…and a reply in the thread",
+            thread: posted.ts()
+        );
+        out.writeln("replied ", reply.ts(), " in the thread of ", posted.ts());
+        0;
+    }
+    catch SlackFailure.rate_limited(seconds) {
+        Stderr().writeln("rate limited: retry in ", seconds.string(), " s");
+        2;
+    }
+    catch SlackFailure.api(error) {
+        Stderr().writeln("Slack said ", error, " (is the app in the channel?)");
+        1;
+    };
+}
