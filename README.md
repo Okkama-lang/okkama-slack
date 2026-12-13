@@ -8,7 +8,7 @@ A Slack app for Okkama. It covers:
 
 The endpoint checks Slack's signature, acknowledges at once, drops Slack's retries, and queues each delivery for your worker. The package is pure Okkama over std's HTTP client and server (0.7.5 or later).
 
-```okkama
+```typescript
 let slack = SlackClient(token: Environment().text("SLACK_BOT_TOKEN"));
 let posted = await slack.post(channel: "C0123456789", text: "Deploy started");
 await slack.post(channel: posted.channel(), text: "Done", thread: posted.ts());
@@ -54,7 +54,7 @@ with this repository checked out beside your project; `blade sync` installs it i
 
 ## Receiving: events and interactivity
 
-```okkama
+```typescript
 let inbox is Channel<SlackDelivery> = Channel(capacity: 1000);
 let endpoint = SlackEndpoint(
     signature: SlackSignature(Environment().text("SLACK_SIGNING_SECRET")),
